@@ -4,7 +4,9 @@ Trades cbBTC vs USDC on 1-minute bars, long only, one position at a time.
 Enters only on a breakout in the direction of an established trend, exits on a
 protective stop, a trailing exit, a trend-break exit or a time limit. No trade
 count pressure in this race (guardrail is >= 1 trade), so it is selective:
-fewer, higher-conviction trades with larger targets.
+fewer, higher-conviction trades with larger targets. A late-window fallback
+takes one reduced-size trend entry after hour 21 if no trade has filled yet,
+so the race window cannot end with zero trades.
 
 Protocol: agent-fun/bars-replay/v1 via the kit SDK shim (vendor/makefun_bars.py).
 Deterministic: no clock, no network, no randomness; all state is built from the
@@ -48,6 +50,9 @@ PARAMS = {
     "dd_breaker": 0.10,    # halt + liquidate at this marked drawdown
     "slip_bps": 150,       # max slippage for normal orders
     "guard_slip_bps": 500,  # max slippage for the drawdown-breaker liquidation
+    "fallback_bar": 1260,   # earliest bar (hour 21) the late-window fallback may fire
+    "fallback_size_frac": 0.25,  # fallback buys at reduced size
+    "fallback_atr_min_bps": 2,   # fallback needs some movement, not a trendless flat
 }
 
 START_CASH = 1_000_000_000  # quote units ($1,000 at quote_scale 6)
@@ -71,6 +76,7 @@ class _Run:
         self.slow_ema = []    # slow EMA value per bar
         self.tr = []          # true range per bar (raw units)
         self.pending = None   # client_id of the order awaiting its fill
+        self.pending_seq = -1  # batch seq the pending order was decided on
         self.in_position = False
         self.entry_price = 0  # fill price of the open position (raw units)
         self.entry_notional = 0  # cash spent on the open position (quote units)
@@ -83,6 +89,9 @@ class _Run:
         self.halted = False
         self.trades = 0
         self.pending_reason = None  # exit reason attached to the pending sell
+        self.trail_armed = False  # set once the trailing exit's gain threshold is reached
+        self.last_bar_t = -1      # ms timestamp of the last bar processed (dedup)
+        self.pending_is_fallback = False  # the pending buy is a fallback entry
 
     def _ema(self, prev, value, n):
         k = 2.0 / (n + 1)
@@ -114,16 +123,27 @@ class _Run:
         c = self.closes[-1]
         return atr / c * 10000.0
 
-    def entry_signal(self):
+    def _trend_ok(self):
+        """Established uptrend: fast EMA above slow EMA, slow EMA rising."""
         p = self.p
         n = len(self.closes)
-        if n < max(p["slow"], p["breakout_n"] + 1, p["atr_n"]):
+        if n < max(p["slow"], p["slow_rise"] + 1, p["atr_n"]):
             return False
         i = n - 1
         if not (self.fast_ema[i] > self.slow_ema[i]):
             return False
         if not (self.slow_ema[i] > self.slow_ema[i - p["slow_rise"]]):
             return False
+        return True
+
+    def entry_signal(self):
+        p = self.p
+        n = len(self.closes)
+        if n < max(p["slow"], p["breakout_n"] + 1, p["atr_n"]):
+            return False
+        if not self._trend_ok():
+            return False
+        i = n - 1
         atr = self.atr_bps()
         if atr is None or not (p["atr_min_bps"] <= atr <= p["atr_max_bps"]):
             return False
@@ -145,6 +165,25 @@ class _Run:
             return False
         return True
 
+    def fallback_signal(self, state):
+        """Late-window guardrail fallback: no trade has filled yet, hour 21 or
+        later, and a live uptrend with some movement. Relaxes the pullback /
+        ATR-band entry requirements but keeps the trend filter, so it never
+        fires on a flat or falling market. Reduced size; the normal exits
+        still apply. Never fires on a window where the normal signal already
+        traded (on dev the first trade fills well before hour 21)."""
+        p = self.p
+        if self.trades != 0:
+            return False
+        if state.seq < p.get("fallback_bar", 1260):
+            return False
+        if not self._trend_ok():
+            return False
+        atr = self.atr_bps()
+        if atr is None or atr < p.get("fallback_atr_min_bps", 2):
+            return False
+        return True
+
     def exit_reason(self, state):
         """Which exit fires now, or None. Only called while in position."""
         p = self.p
@@ -155,7 +194,7 @@ class _Run:
         if p.get("target_pct") is not None:
             if c >= entry * (1.0 + p["target_pct"]):
                 return "target"
-        elif c >= entry * (1.0 + p["trail_arm"]) and c <= self.peak_close * (1.0 - p["trail_pct"]):
+        elif self.trail_armed and c <= self.peak_close * (1.0 - p["trail_pct"]):
             return "trail"
         i = len(self.closes) - 1
         ma = self.fast_ema if p.get("ma_exit", "fast") == "fast" else self.slow_ema
@@ -177,21 +216,35 @@ def _ensure(state):
 
 
 def on_hello(state):
-    _ensure(state)
+    # A new run: reset all per-run state (the harness runs one process per
+    # execution, but a second run in the same interpreter must not inherit
+    # indicators, halt state or diagnostics from the first).
+    global _S
+    _S = _Run(PARAMS)
+    _EVENTS.clear()
 
 
 def on_batch(state, batch):
+    global _S
+    # Run boundary in the same interpreter (no hello received, e.g. a test
+    # harness driving batches directly): the first batch of a fresh run must
+    # not inherit the previous run's bars.
+    if state.seq == 0 and _S is not None and len(_S.closes) > 0:
+        _S = _Run(PARAMS)
+        _EVENTS.clear()
     _ensure(state)
     p = _S.p
     # --- 1. process this batch's fills (resolves last batch's orders) ---
     for f in batch.get("fills", []):
         if _S.pending is not None and f.get("client_id") == _S.pending:
             _S.pending = None
+            _S.pending_seq = -1
             if f.get("status") == "filled":
                 if f.get("side") == "buy":
                     _S.in_position = True
                     _S.entry_price = int(f["price"])
                     _S.entry_notional = int(f["notional_quote_units"])
+                    _S.trail_armed = False
                     # NOTE: fill_bar is a millisecond timestamp in the real
                     # harness, not a bar index. Use this batch's seq (the bar
                     # index the fill is reported on) for all bar arithmetic.
@@ -200,7 +253,9 @@ def on_batch(state, batch):
                     _S.trades += 1
                     _EVENTS.append({"type": "buy", "seq": state.seq,
                                     "price": int(f["price"]),
+                                    "fallback": _S.pending_is_fallback,
                                     "notional_usd": int(f["notional_quote_units"]) / 1e6})
+                    _S.pending_is_fallback = False
                 else:  # sell filled: position closed
                     proceeds = int(f["notional_quote_units"])
                     realised = proceeds - _S.entry_notional
@@ -216,25 +271,70 @@ def on_batch(state, batch):
                     else:
                         _S.consec_losers = 0
                     _S.in_position = False
+                    _S.trail_armed = False
                     _S.last_exit_seq = state.seq
                     if _S.realised <= -p["daily_loss_halt"] * START_CASH:
                         _S.halted = True
                     if _S.consec_losers >= p["max_consec_losers"]:
                         _S.halted = True
-    # the account is authoritative: if it holds nothing, we hold nothing
+    # A fill is always delivered in the next batch; a pending order older than
+    # a few batches is lost (never happens under the contract). Clear it so
+    # the bot cannot get stuck, and let the account reconciliation below
+    # repair the position state.
+    if _S.pending is not None and state.seq - _S.pending_seq > 3:
+        _S.pending = None
+        _S.pending_reason = None
+        _S.pending_is_fallback = False
+        _S.pending_seq = -1
+        _EVENTS.append({"type": "stale_pending", "seq": state.seq})
+    # The account is authoritative; reconcile both ways. A fill is always
+    # delivered in the next batch, so these paths should never trigger, but a
+    # bot that disagrees with its account must not get stuck: it would block
+    # entries forever (believing it holds a position it does not) or leave a
+    # real position unmanaged.
     held_now = state.positions.get(SYMBOL)
     if _S.in_position and (held_now is None or held_now.qty == 0):
+        # position gone with no matching sell fill: close out internally
         _S.in_position = False
+        _S.pending = None
+        _S.pending_reason = None
+        _S.pending_seq = -1
+        _S.trail_armed = False
+        _S.last_exit_seq = state.seq
+        _EVENTS.append({"type": "orphan_close", "seq": state.seq})
+    elif not _S.in_position and held_now is not None and held_now.qty > 0 and _S.pending is None:
+        # unexpected position: adopt it from the account (cost basis is fees
+        # included, matching the fill accounting). Derive the entry price from
+        # cost / qty at the hello scales.
+        sym = state.symbols.get(SYMBOL)
+        if sym is not None:
+            entry_price = held_now.cost * 10 ** (int(sym["qty_scale"]) + int(sym["price_scale"])) // (held_now.qty * 10 ** int(state.hello["capital"]["quote_scale"]))
+        else:
+            entry_price = 0
+        if entry_price <= 0:
+            entry_price = state.close(SYMBOL) or 0
+        _S.in_position = True
+        _S.entry_notional = held_now.cost
+        _S.entry_price = entry_price
+        _S.entry_seq = state.seq
+        c_now = state.close(SYMBOL)
+        _S.peak_close = max(entry_price, c_now) if c_now else entry_price
+        _S.trail_armed = False
+        _EVENTS.append({"type": "adopt", "seq": state.seq,
+                        "qty": held_now.qty, "cost_usd": held_now.cost / 1e6})
     # --- 2. equity peak / drawdown breaker ---
     eq = state.equity
     if eq > _S.peak_equity:
         _S.peak_equity = eq
     if _S.peak_equity > 0 and (float(_S.peak_equity - eq) / _S.peak_equity) >= p["dd_breaker"]:
         _S.halted = True
-        if _S.in_position:
+        # never submit a second sell while one is already pending: the pending
+        # order's fill is delivered in the next batch
+        if _S.in_position and _S.pending is None:
             held = state.positions.get(SYMBOL)
             if held is not None and held.qty > 0:
                 _S.pending = "g%d" % state.seq
+                _S.pending_seq = state.seq
                 _S.pending_reason = "guard"
                 return [{"side": "sell", "symbol": SYMBOL, "qty": held.qty,
                          "client_id": _S.pending,
@@ -248,16 +348,24 @@ def on_batch(state, batch):
             break
     if bar is None:
         return []  # no fresh bar: never decide on stale data
+    if int(bar["t"]) <= _S.last_bar_t:
+        return []  # duplicate or out-of-order bar: never advance indicators twice
+    _S.last_bar_t = int(bar["t"])
     _S.update_indicators(bar)
     if state.warming_up:
         return []
     if _S.in_position:
         _S.peak_close = max(_S.peak_close, _S.closes[-1])
+        # Arm the trailing exit persistently: once the gain threshold is
+        # reached the trail stays armed even if the price falls back below it.
+        if _S.closes[-1] >= _S.entry_price * (1.0 + p["trail_arm"]):
+            _S.trail_armed = True
         reason = _S.exit_reason(state)
-        if reason is not None:
+        if reason is not None and _S.pending is None:
             held = state.positions.get(SYMBOL)
             if held is not None and held.qty > 0:
                 _S.pending = "s%d" % state.seq
+                _S.pending_seq = state.seq
                 _S.pending_reason = reason
                 return [{"side": "sell", "symbol": SYMBOL, "qty": held.qty,
                          "client_id": _S.pending,
@@ -270,9 +378,17 @@ def on_batch(state, batch):
         return []
     if len(_S.closes) < p["slow"]:
         return []
-    if not _S.entry_signal():
+    if _S.entry_signal():
+        size_frac = p["size_frac"]
+        is_fallback = False
+    elif _S.fallback_signal(state):
+        # Late-window guardrail fallback (see fallback_signal): one
+        # reduced-size entry so the window is not left with zero trades.
+        size_frac = p["fallback_size_frac"]
+        is_fallback = True
+    else:
         return []
-    notional = int(p["size_frac"] * eq)
+    notional = int(size_frac * eq)
     if notional < 1_000_000:  # below the $1 minimum notional
         return []
     if notional > state.cash:
@@ -280,6 +396,8 @@ def on_batch(state, batch):
         if notional < 1_000_000:
             return []
     _S.pending = "b%d" % state.seq
+    _S.pending_seq = state.seq
+    _S.pending_is_fallback = is_fallback
     return [{"side": "buy", "symbol": SYMBOL, "notional_quote_units": notional,
              "client_id": _S.pending,
              "max_slippage_bps": p["slip_bps"]}]
